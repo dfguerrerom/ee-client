@@ -74,23 +74,33 @@ class Task(CamelCaseModel):
 
 
 class TasksResponse(CamelCaseModel):
-    operations: List[Task]
+    # The Cloud API leaves the key out of a page that has no operations.
+    operations: List[Task] = Field(default_factory=list)
+
+
+# Same page size as ``ee.data.listOperations``.
+_TASKLIST_PAGE_SIZE = 500
 
 
 async def get_tasks_async(client: "EESession") -> TasksResponse:
-    """Search for the described task in the user Task list return None if
-    nothing is found.
+    """List all the tasks of the session's project.
 
-    Args:
-        task_descripsion: the task description
+    Follows ``nextPageToken`` until the last page, so the result holds every
+    task the Cloud API still lists.
 
     Returns:
-        return the found task else None
+        The tasks, in the order the Cloud API lists them.
     """
     url = "{earth_engine_api_url}/projects/{project}" + "/operations"
-    response_data = await client.rest_call("GET", url)
-    operations_response = TasksResponse.model_validate(response_data)
-    return operations_response
+    params = {"pageSize": _TASKLIST_PAGE_SIZE}
+    operations: List[Task] = []
+    while True:
+        response_data = await client.rest_call("GET", url, params=params)
+        operations += TasksResponse.model_validate(response_data).operations
+        page_token = response_data.get("nextPageToken")
+        if not page_token:
+            return TasksResponse(operations=operations)
+        params = {"pageSize": _TASKLIST_PAGE_SIZE, "pageToken": page_token}
 
 
 async def get_task_async(client: "EESession", task_id: str) -> Optional[Task]:
@@ -120,14 +130,13 @@ async def get_task_async(client: "EESession", task_id: str) -> Optional[Task]:
 async def get_task_by_name_async(
     client: "EESession", asset_name: str
 ) -> Optional[Task]:
-    """Search for the described task in the user Task list return None if
-    nothing is found.
+    """Find a task by its description among all the tasks of the project.
 
     Args:
-        task_descripsion: the task description
+        asset_name: the task description to match.
 
     Returns:
-        return the found task else None
+        The first matching task in list order, or None if no task matches.
     """
     operations_response = await get_tasks_async(client)
     for task in operations_response.operations:
