@@ -126,3 +126,78 @@ async def test_cancel_task_propagates_rest_errors():
 
     with pytest.raises(EERestException):
         await cancel_task_async(client, "ABC123")
+
+
+def _operation(task_id: str, description: str) -> dict:
+    return {
+        "name": f"projects/ee-project/operations/{task_id}",
+        "metadata": {
+            "@type": "type.googleapis.com/google.earthengine.v1.OperationMetadata",
+            "state": "SUCCEEDED",
+            "description": description,
+            "priority": 100,
+            "createTime": "2026-12-18T12:00:00Z",
+            "type": "EXPORT_IMAGE",
+        },
+        "done": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_get_tasks_without_tasks_is_empty():
+    """The Cloud API answers ``{}`` (no ``operations`` key) for a project
+    that has no tasks yet."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from eeclient.tasks import get_task_by_name_async, get_tasks_async
+
+    client = MagicMock()
+    client.rest_call = AsyncMock(return_value={})
+
+    assert (await get_tasks_async(client)).operations == []
+    assert await get_task_by_name_async(client, "my-export") is None
+
+
+@pytest.mark.asyncio
+async def test_get_tasks_follows_next_page_token():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from eeclient.tasks import get_tasks_async
+
+    client = MagicMock()
+    client.rest_call = AsyncMock(
+        side_effect=[
+            {"operations": [_operation("A", "first")], "nextPageToken": "page-2"},
+            {"nextPageToken": "page-3"},
+            {"operations": [_operation("C", "third")]},
+        ]
+    )
+
+    response = await get_tasks_async(client)
+
+    assert [task.id for task in response.operations] == ["A", "C"]
+    tokens = [
+        call.kwargs["params"].get("pageToken")
+        for call in client.rest_call.await_args_list
+    ]
+    assert tokens == [None, "page-2", "page-3"]
+
+
+@pytest.mark.asyncio
+async def test_get_task_by_name_searches_past_the_first_page():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from eeclient.tasks import get_task_by_name_async
+
+    client = MagicMock()
+    client.rest_call = AsyncMock(
+        side_effect=[
+            {"operations": [_operation("A", "other")], "nextPageToken": "page-2"},
+            {"operations": [_operation("B", "my-export")]},
+        ]
+    )
+
+    task = await get_task_by_name_async(client, "my-export")
+
+    assert task is not None
+    assert task.id == "B"
