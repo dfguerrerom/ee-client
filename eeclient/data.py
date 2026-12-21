@@ -202,6 +202,24 @@ async def get_asset_async(
         raise
 
 
+async def _list_folder_assets(client: "EESession", folder: str) -> List[dict]:
+    """List the direct children of a folder, following ``nextPageToken``.
+
+    The server caps each page and may return fewer assets than asked for, so a
+    single call can stop short of the folder's content.
+    """
+    url = f"https://earthengine.googleapis.com/v1alpha/{folder}/:listAssets"
+    assets: List[dict] = []
+    params = None
+    while True:
+        response = await client.rest_call("GET", url, params=params)
+        assets += response.get("assets", [])
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            return assets
+        params = {"pageToken": page_token}
+
+
 async def _list_assets_concurrently(client: "EESession", folders):
     """List assets concurrently.
 
@@ -210,16 +228,12 @@ async def _list_assets_concurrently(client: "EESession", folders):
         folders: A list of folder names (or identifiers) for which to list assets.
 
     Returns:
-        A list of asset groups where each group is the list of assets in the folder.
+        A list of asset groups where each group is the list of assets in the
+        folder, across every page. Empty folders are left out.
     """
-    urls = [
-        f"https://earthengine.googleapis.com/v1alpha/{folder}/:listAssets"
-        for folder in folders
-    ]
-
-    tasks = (client.rest_call("GET", url) for url in urls)
-    responses = await asyncio.gather(*tasks)
-    return [response["assets"] for response in responses if response.get("assets")]
+    tasks = (_list_folder_assets(client, folder) for folder in folders)
+    groups = await asyncio.gather(*tasks)
+    return [assets for assets in groups if assets]
 
 
 async def get_assets_async(client: "EESession", folder: str = "") -> List[dict]:
