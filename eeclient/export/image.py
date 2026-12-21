@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import TYPE_CHECKING, Dict, Optional, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Union
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
@@ -109,6 +109,17 @@ class AffineTransform(BaseModel):
     scaleY: float
     translateY: float
 
+    def to_list(self) -> List[float]:
+        """Return the six numbers in the order ``ee.Image.reproject`` takes."""
+        return [
+            self.scaleX,
+            self.shearX,
+            self.translateX,
+            self.shearY,
+            self.scaleY,
+            self.translateY,
+        ]
+
 
 class PixelGrid(BaseModel):
     dimensions: Optional[GridDimensions] = None
@@ -147,6 +158,18 @@ class ExtraExportOptions(BaseExportModel):
     crs_transform: Optional[AffineTransform] = None
     # TODO I didn't add dimensions...
 
+    @field_validator("crs_transform", mode="before")
+    @classmethod
+    def _accept_six_numbers(cls, v):
+        # ee.batch takes crs_transform as a list of six numbers.
+        if isinstance(v, (list, tuple)):
+            if len(v) != 6:
+                raise ValueError(
+                    f"crs_transform needs 6 numbers, got {len(v)}: {list(v)}"
+                )
+            return dict(zip(AffineTransform.model_fields, v))
+        return v
+
 
 async def _export_image(
     client: "EESession",
@@ -165,7 +188,7 @@ async def _export_image(
     ] = None,  # type: ignore
     scale: Optional[float] = None,
     crs: Optional[str] = None,
-    crs_transform: Optional[AffineTransform] = None,
+    crs_transform: Optional[Union[AffineTransform, Sequence[float]]] = None,
 ) -> Task:
     """
     Export an image to either Google Drive or Earth Engine Asset.
@@ -201,12 +224,18 @@ async def _export_image(
         crs=crs,
         crs_transform=crs_transform,
     )
-    image_params = image_options.model_dump(by_alias=False, exclude_none=True)
+    image_params = image_options.model_dump(
+        by_alias=False, exclude_none=True, exclude={"crs_transform"}
+    )
+    # ee builds reproject(crsTransform=...) from this and only takes a list.
+    if image_options.crs_transform is not None:
+        image_params["crs_transform"] = image_options.crs_transform.to_list()
 
-    # Do this to avoid set the region in the ExportOptions model,
-    # it cannot validate it...
-    # TODO: check the error
-    image_params["region"] = region
+    # The region stays out of the pydantic models, which can't validate an
+    # ee.Geometry. ee reads a None region as GeoJSON and fails, so leave it out
+    # and let Earth Engine use the image footprint, as ee.batch does.
+    if region is not None:
+        image_params["region"] = region
 
     image, updated_image_params, dimensions_consumed = image._apply_crs_and_affine(
         image_params
@@ -246,7 +275,7 @@ async def image_to_drive_async(
     ] = None,  # type: ignore
     scale: Optional[float] = None,
     crs: Optional[str] = None,
-    crs_transform: Optional[AffineTransform] = None,
+    crs_transform: Optional[Union[AffineTransform, Sequence[float]]] = None,
 ) -> Task:
     """Abstracts the export of an image to Google Drive.
 
@@ -292,7 +321,7 @@ async def image_to_asset_async(
     ] = None,  # type: ignore
     scale: Optional[float] = None,
     crs: Optional[str] = None,
-    crs_transform: Optional[AffineTransform] = None,
+    crs_transform: Optional[Union[AffineTransform, Sequence[float]]] = None,
     pyramiding_policy: Optional[PyramidingPolicy] = None,
     pyramiding_policy_overrides: Optional[Dict[str, PyramidingPolicy]] = None,
 ) -> Task:

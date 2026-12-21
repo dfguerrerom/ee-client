@@ -1,4 +1,4 @@
-from typing import Any, Dict, Optional, Protocol, Union
+from typing import Any, Dict, Optional, Protocol, Sequence, Union
 from eeclient.export.image import (
     AffineTransform,
     ImageFileFormat,
@@ -22,7 +22,7 @@ class ExportProtocol(Protocol):
         region: Union[Any, str] = ...,
         scale: Optional[float] = ...,
         crs: Optional[str] = ...,
-        crs_transform: Optional[AffineTransform] = ...,
+        crs_transform: Optional[Union[AffineTransform, Sequence[float]]] = ...,
         pyramiding_policy: Optional[PyramidingPolicy] = ...,
         pyramiding_policy_overrides: Optional[Dict[str, PyramidingPolicy]] = ...,
     ) -> dict: ...
@@ -42,7 +42,7 @@ class ExportProtocol(Protocol):
         region: Union[Any, str] = ...,
         scale: Optional[float] = ...,
         crs: Optional[str] = ...,
-        crs_transform: Optional[AffineTransform] = ...,
+        crs_transform: Optional[Union[AffineTransform, Sequence[float]]] = ...,
     ) -> dict: ...
 
     async def table_to_drive_async(
