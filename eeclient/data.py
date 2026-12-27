@@ -2,7 +2,7 @@ import asyncio
 from collections import defaultdict
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional, Union
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 from eeclient.exceptions import EERestException
 from eeclient.models import MapTileOptions
@@ -236,8 +236,39 @@ async def _list_assets_concurrently(client: "EESession", folders):
     return [assets for assets in groups if assets]
 
 
+async def _walk_assets(
+    client: "EESession", folder: str, container_types: Tuple[str, ...]
+) -> List[dict]:
+    """List a folder recursively, without cache.
+
+    Args:
+        client: The asynchronous session object.
+        folder: The starting folder name or id.
+        container_types: The asset types whose children are listed too.
+
+    Returns:
+        List of assets with their type, name, and id.
+    """
+    folders = [folder]
+    asset_list: List[dict] = []
+
+    while folders:
+        assets_groups = await _list_assets_concurrently(client, folders)
+        assets = [
+            {"type": asset["type"], "name": asset["name"], "id": asset["id"]}
+            for group in assets_groups
+            for asset in group
+        ]
+        asset_list += assets
+        folders = [a["name"] for a in assets if a["type"] in container_types]
+
+    return asset_list
+
+
 async def get_assets_async(client: "EESession", folder: str = "") -> List[dict]:
     """Get all assets in a folder recursively (async version).
+
+    Image collections are listed, but not the images inside them.
 
     Responses are cached for 10 seconds to prevent redundant API calls.
     Concurrent requests with identical parameters are deduplicated.
@@ -250,34 +281,9 @@ async def get_assets_async(client: "EESession", folder: str = "") -> List[dict]:
         List of assets with their type, name, and id.
     """
     cache_key = client._assets_cache.make_cache_key(folder)
-
-    async def _fetch_assets():
-        folder_queue = asyncio.Queue()
-        await folder_queue.put(folder)
-        asset_list = []
-
-        while not folder_queue.empty():
-            current_folders = [
-                await folder_queue.get() for _ in range(folder_queue.qsize())
-            ]
-            assets_groups = await _list_assets_concurrently(client, current_folders)
-
-            for assets in assets_groups:
-                for asset in assets:
-                    asset_list.append(
-                        {
-                            "type": asset["type"],
-                            "name": asset["name"],
-                            "id": asset["id"],
-                        }
-                    )
-                    if asset["type"] == "FOLDER":
-                        await folder_queue.put(asset["name"])
-
-        return asset_list
-
-    # Don't pass any arguments since _fetch_assets is a closure
-    return await client._assets_cache.get_or_fetch(cache_key, _fetch_assets)
+    return await client._assets_cache.get_or_fetch(
+        cache_key, _walk_assets, client, folder, ("FOLDER",)
+    )
 
 
 async def create_folder_async(client: "EESession", folder: Union[Path, str]) -> str:
@@ -361,7 +367,7 @@ async def delete_folder_async(
     client, folder_id: Union[str, Path], recursive: bool = False
 ) -> None:
     """Delete a folder asset. If recursive is True, first delete all child
-    assets asynchronously.
+    assets asynchronously, including the images inside image collections.
 
     Args:
         client: The Earth Engine session object.
@@ -372,7 +378,9 @@ async def delete_folder_async(
     folder_id = str(folder_id)
     if recursive:
         logger.debug(f"Recursively deleting folder: {folder_id}")
-        assets = await get_assets_async(client, folder_id)
+        # Earth Engine refuses to delete a folder or collection that still has
+        # assets, so this needs all of them, as they are now.
+        assets = await _walk_assets(client, folder_id, ("FOLDER", "IMAGE_COLLECTION"))
         if assets:
             depth_to_assets = defaultdict(list)
             for asset in assets:
