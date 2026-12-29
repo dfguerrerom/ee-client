@@ -29,7 +29,7 @@ class _StubProvider:
 
     def initial_snapshot(self):
         return CredentialSnapshot(
-            access_token="token",
+            access_token=f"token-{self.refreshes}",
             project_id="ee-project",
             expiry_date=int((time.time() + 3600) * 1000),
             native=object(),
@@ -58,6 +58,7 @@ class _Harness:
         self.session._rate.qps = None  # its waits would mix with the backoff
         self.script = []
         self.requests = 0
+        self.tokens = []
         self.sleeps = []
         self._caplog = caplog
 
@@ -73,6 +74,7 @@ class _Harness:
     def _answer(self, request):
         step = self.script[min(self.requests, len(self.script) - 1)]
         self.requests += 1
+        self.tokens.append(request.headers["Authorization"])
         if isinstance(step, Exception):
             raise step
         return step
@@ -160,10 +162,25 @@ def test_an_undecodable_body_logs_one_error(harness):
     assert len(harness.logged(logging.ERROR)) == 1
 
 
-def test_credentials_are_refreshed_only_when_a_retry_follows(harness):
+def test_every_rejected_token_is_refreshed(harness):
     with pytest.raises(EERestException) as excinfo:
         harness.call(_error(401, "expired"))
 
     assert excinfo.value.code == 401
     assert harness.requests == 4
-    assert harness.provider.refreshes == 3
+    assert harness.provider.refreshes == 4
+    assert harness.sleeps == [2, 4, 8]
+
+
+def test_a_single_attempt_call_does_not_leave_a_rejected_token(harness):
+    """With one attempt there is no retry to refresh for, but the next call
+    must not repeat the token that was just refused."""
+    script = (_error(401, "revoked"), httpx.Response(200, json={"result": 1}))
+
+    with pytest.raises(EERestException) as excinfo:
+        harness.call(*script, max_attempts=1)
+    assert excinfo.value.code == 401
+
+    assert harness.call(*script, max_attempts=1) == {"result": 1}
+    assert harness.tokens == ["Bearer token-0", "Bearer token-1"]
+    assert harness.sleeps == []

@@ -437,6 +437,10 @@ class EESession(CredentialMixin):
                         f"Request failed, max retry attempts reached "
                         f"({attempt}/{max_attempts}): {failure}"
                     )
+                    if e.code == 401:
+                        # Only expiry triggers a refresh elsewhere, so the next
+                        # call would send the same rejected token
+                        await self.set_credentials()
                     if e.code in (429, 401):
                         raise EERestException(
                             {
