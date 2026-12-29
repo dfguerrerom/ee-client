@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.4.1
+
+### Fixes
+
+- A failed request that will be retried logs a WARNING with the attempt number
+  and the wait, instead of an ERROR. ERROR is logged once, when the call fails
+  for good, and the last failed attempt raises without waiting first (#53).
+- `get_tasks_async` lists every page of tasks, and returns an empty list for a
+  project without tasks instead of raising a `ValidationError`.
+  `get_task_by_name_async` finds tasks past the first page.
+- `get_assets_async` lists every page of each folder; assets and subfolders past
+  the first page were missing.
+- `image_to_asset_async` and `image_to_drive_async` accept `crs_transform` as a
+  list of 6 numbers as well as an `AffineTransform`, which failed before, and
+  can be called without a `region`, which then defaults to the image footprint.
+
 ## 3.4.0
 
 ### Features
