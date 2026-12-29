@@ -27,7 +27,11 @@ from eeclient.exceptions import (
     SepalCredentialsUnavailableError,
     ServiceAccountFileRefusedError,
 )
-from eeclient.helpers import should_verify_tls
+from eeclient.helpers import (
+    get_tls_verify_for_httpx,
+    get_tls_verify_for_requests,
+    should_verify_tls,
+)
 from eeclient.models import GoogleTokens, SepalHeaders
 
 log = logging.getLogger("eeclient")
@@ -315,7 +319,7 @@ class SepalSessionProvider:
             try:
                 async with httpx.AsyncClient(
                     cookies=cookies,
-                    verify=self.verify_ssl,
+                    verify=get_tls_verify_for_httpx(self.sepal_host),
                     limits=httpx.Limits(
                         max_connections=100, max_keepalive_connections=50
                     ),
@@ -342,7 +346,7 @@ class SepalSessionProvider:
         last_status = None
         session = requests.Session()
         session.cookies.set("SEPAL-SESSIONID", self.sepal_session_id)
-        session.verify = self.verify_ssl
+        session.verify = get_tls_verify_for_requests(self.sepal_host)
         try:
             while attempt < self.max_retries:
                 attempt += 1

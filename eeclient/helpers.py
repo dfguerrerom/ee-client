@@ -1,8 +1,12 @@
-import os
-import requests
 import logging
-from eeclient.models import SepalHeaders, SepalUser
+import os
+import ssl
 from typing import Optional, Union
+
+import certifi
+import requests
+
+from eeclient.models import SepalHeaders, SepalUser
 
 from ee.imagecollection import ImageCollection
 from ee.feature import Feature
@@ -30,6 +34,57 @@ def should_verify_tls(host: Optional[str] = None) -> bool:
         return False
     if host and host in _LOCAL_INSECURE_HOSTS:
         return False
+    return True
+
+
+def get_tls_verify_for_httpx(
+    host: Optional[str] = None,
+) -> Union[bool, ssl.SSLContext]:
+    """Return the ``verify`` argument for ``httpx`` clients targeting ``host``.
+
+    Evaluates TLS trust per target host:
+    - Returns ``False`` if verification is disabled for ``host`` via
+      ``EECLIENT_INSECURE_TLS`` or local-dev host exemption.
+    - When ``EECLIENT_CA_BUNDLE`` is set, builds an :class:`ssl.SSLContext`
+      loaded with Mozilla roots (via ``certifi``) plus the custom CA bundle so
+      both public hosts and self-signed/private CAs verify without triggering
+      ``httpx`` 0.28's deprecation of ``verify=<str>``.
+    - Otherwise returns ``True``.
+    """
+    if not should_verify_tls(host):
+        return False
+    ca_bundle = os.getenv("EECLIENT_CA_BUNDLE", "").strip()
+    if ca_bundle:
+        ctx = ssl.create_default_context(cafile=certifi.where())
+        if os.path.isdir(ca_bundle):
+            ctx.load_verify_locations(capath=ca_bundle)
+        else:
+            ctx.load_verify_locations(cafile=ca_bundle)
+        return ctx
+    return True
+
+
+def get_tls_verify_for_requests(
+    host: Optional[str] = None,
+) -> Union[bool, str]:
+    """Return the ``verify`` value for ``requests`` sessions targeting ``host``.
+
+    Evaluates TLS trust per target host:
+    - Returns ``False`` if verification is disabled for ``host`` via
+      ``EECLIENT_INSECURE_TLS`` or local-dev host exemption.
+    - When ``EECLIENT_CA_BUNDLE`` is set, validates that the path exists and
+      returns it for ``session.verify``.
+    - Otherwise returns ``True``.
+    """
+    if not should_verify_tls(host):
+        return False
+    ca_bundle = os.getenv("EECLIENT_CA_BUNDLE", "").strip()
+    if ca_bundle:
+        if not os.path.exists(ca_bundle):
+            raise FileNotFoundError(
+                f"EECLIENT_CA_BUNDLE path does not exist: {ca_bundle}"
+            )
+        return ca_bundle
     return True
 
 
@@ -96,7 +151,7 @@ def get_sepal_headers_from_auth(
         )
 
     session = requests.Session()
-    session.verify = should_verify_tls(sepal_host)
+    session.verify = get_tls_verify_for_requests(sepal_host)
 
     creds_response = session.post(
         f"https://{sepal_host}/api/user/login",
