@@ -7,8 +7,10 @@ import asyncio
 import httpx
 import logging
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 
 from eeclient.exceptions import EEClientError, EERestException
+from eeclient.helpers import get_tls_verify_for_httpx
 from eeclient.models import GEEHeaders, SepalHeaders
 from eeclient.credential_mixin import CredentialMixin
 from eeclient.loopstate import (
@@ -37,6 +39,7 @@ logger = logging.getLogger("eeclient")
 
 # Default values that won't raise exceptions during import
 EARTH_ENGINE_API_URL = "https://earthengine.googleapis.com/v1alpha"
+_EARTH_ENGINE_HOST = urlparse(EARTH_ENGINE_API_URL).hostname
 
 # Rate limits, expired auth and service unavailability
 RETRYABLE_CODES = (429, 401, 502, 503, 504)
@@ -296,7 +299,7 @@ class EESession(CredentialMixin):
                         limits=httpx.Limits(
                             max_connections=40, max_keepalive_connections=20
                         ),
-                        verify=getattr(self, "verify_ssl", True),
+                        verify=get_tls_verify_for_httpx(_EARTH_ENGINE_HOST),
                     )
         return resources.client
 
