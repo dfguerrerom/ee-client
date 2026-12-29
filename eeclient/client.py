@@ -38,6 +38,9 @@ logger = logging.getLogger("eeclient")
 # Default values that won't raise exceptions during import
 EARTH_ENGINE_API_URL = "https://earthengine.googleapis.com/v1alpha"
 
+# Rate limits, expired auth and service unavailability
+RETRYABLE_CODES = (429, 401, 502, 503, 504)
+
 
 class EESession(CredentialMixin):
     def __init__(
@@ -358,10 +361,12 @@ class EESession(CredentialMixin):
         as JSON, for endpoints that answer with an image rather than a
         document (``image:computePixels``). Errors are unaffected: the failure
         path already inspects ``Content-Type`` before parsing.
+
+        A failure that will be retried logs at WARNING; ERROR is logged once,
+        when the call fails for good.
         """
 
         attempt = 0
-        last_error = None
 
         while attempt < max_attempts:
             try:
@@ -390,9 +395,6 @@ class EESession(CredentialMixin):
                                 "Content-Type", ""
                             ):
                                 error_data = response.json().get("error", {})
-                                self.logger.error(
-                                    f"Request failed with error: {error_data}"
-                                )
                                 raise EERestException(error_data)
                             else:
                                 error_data = {
@@ -401,9 +403,6 @@ class EESession(CredentialMixin):
                                     or "Unknown HTTP error",
                                     "status": response.status_code,
                                 }
-                                self.logger.error(
-                                    f"Request failed with HTTP error: {error_data}"
-                                )
                                 raise EERestException(error_data)
 
                         if raw:
@@ -412,7 +411,6 @@ class EESession(CredentialMixin):
                         try:
                             return response.json()
                         except Exception as e:
-                            self.logger.error(f"Error parsing JSON response: {str(e)}")
                             self.logger.debug(
                                 f"Response content: {response.text[:500]}..."
                             )
@@ -425,74 +423,65 @@ class EESession(CredentialMixin):
                             )
 
             except EERestException as e:
-                last_error = e
-                if e.code in [429, 401, 503, 502, 504]:
-                    # Retry for rate limits, auth issues, and service unavailability
-                    error_type = (
-                        "Rate limit exceeded"
-                        if e.code == 429
-                        else "Unauthorized" if e.code == 401 else "Service unavailable"
-                    )
-                    attempt += 1
-                    wait_time = min(initial_wait * (2**attempt), max_wait)
+                failure = f"{e.message} (code {e.code}, status {e.status})"
+                if e.details:
+                    failure += f", details: {e.details}"
 
-                    self.logger.debug(
-                        f"{error_type}. Attempt {attempt}/{max_attempts}. "
-                        f"Waiting {wait_time} seconds..."
-                    )
-
-                    if e.code == 401:
-                        await self.set_credentials()
-
-                    await asyncio.sleep(wait_time)
-                    continue
-                else:
-                    self.logger.error(f"EERestException: {e}")
+                if e.code not in RETRYABLE_CODES:
+                    self.logger.error(f"Request failed: {failure}")
                     raise
 
-            except httpx.HTTPError as e:
-                # Explicitly handle network-related errors
-                last_error = e
                 attempt += 1
-                wait_time = min(initial_wait * (2**attempt), max_wait)
-
-                error_type = type(e).__name__
-                self.logger.error(
-                    f"Network error ({error_type}) on attempt "
-                    f"{attempt}/{max_attempts}: {str(e)}"
-                )
-
-                if isinstance(
-                    e,
-                    (
-                        httpx.ConnectTimeout,
-                        httpx.ReadTimeout,
-                        httpx.ConnectError,
-                        httpx.ReadError,
-                        httpx.WriteError,
-                        httpx.PoolTimeout,
-                    ),
-                ):
-                    self.logger.info(
-                        f"Transient network error, retrying in {wait_time} seconds"
-                    )
-                else:
-                    self.logger.warning(f"Non-transient network error: {str(e)}")
-
                 if attempt >= max_attempts:
                     self.logger.error(
-                        f"Max retry attempts reached for network error: {str(e)}"
+                        f"Request failed, max retry attempts reached "
+                        f"({attempt}/{max_attempts}): {failure}"
                     )
+                    if e.code == 401:
+                        # Only expiry triggers a refresh elsewhere, so the next
+                        # call would send the same rejected token
+                        await self.set_credentials()
+                    if e.code in (429, 401):
+                        raise EERestException(
+                            {
+                                "code": e.code,
+                                "message": f"Max retry attempts reached: {e.message}",
+                            }
+                        ) from e
                     raise
+
+                wait_time = min(initial_wait * (2**attempt), max_wait)
+                self.logger.warning(
+                    f"Request failed on attempt {attempt}/{max_attempts}, "
+                    f"retrying in {wait_time} seconds: {failure}"
+                )
+
+                if e.code == 401:
+                    await self.set_credentials()
 
                 await asyncio.sleep(wait_time)
 
-            except Exception as e:
-                last_error = e
-                error_type = type(e).__name__
-                self.logger.error(
-                    f"Unexpected error in rest_call ({error_type}): {str(e)}"
+            except httpx.HTTPError as e:
+                failure = f"{type(e).__name__}: {e}"
+
+                attempt += 1
+                if attempt >= max_attempts:
+                    self.logger.error(
+                        f"Network error, max retry attempts reached "
+                        f"({attempt}/{max_attempts}): {failure}"
+                    )
+                    raise
+
+                wait_time = min(initial_wait * (2**attempt), max_wait)
+                self.logger.warning(
+                    f"Network error on attempt {attempt}/{max_attempts}, "
+                    f"retrying in {wait_time} seconds: {failure}"
                 )
+                await asyncio.sleep(wait_time)
+
+            except Exception as e:
+                error_type = type(e).__name__
+                failure = f"{error_type}: {e}"
 
                 import traceback
 
@@ -501,43 +490,25 @@ class EESession(CredentialMixin):
                 # Only retry for potentially recoverable errors
                 if error_type in ["JSONDecodeError", "TimeoutError", "ConnectionError"]:
                     attempt += 1
-                    wait_time = min(initial_wait * (2**attempt), max_wait)
                     if attempt < max_attempts:
-                        self.logger.info(
-                            f"Potentially recoverable error, retrying in "
-                            f"{wait_time} seconds"
+                        wait_time = min(initial_wait * (2**attempt), max_wait)
+                        self.logger.warning(
+                            f"Unexpected error on attempt {attempt}/{max_attempts}, "
+                            f"retrying in {wait_time} seconds: {failure}"
                         )
                         await asyncio.sleep(wait_time)
                         continue
 
+                self.logger.error(f"Unexpected error in rest_call: {failure}")
                 raise
 
-        # If we've reached here, we've exhausted all retries
-        if last_error is None:
-            # This should not happen normally but handle it defensively
-            raise EERestException(
-                {
-                    "code": 500,
-                    "message": "Max retry attempts reached with unknown error",
-                }
-            )
-        elif isinstance(last_error, EERestException):
-            if last_error.code in [429, 401]:
-                raise EERestException(
-                    {
-                        "code": last_error.code,
-                        "message": f"Max retry attempts reached: {last_error.message}",
-                    }
-                )
-            else:
-                raise last_error
-        else:
-            raise EERestException(
-                {
-                    "code": 500,
-                    "message": f"Max retry attempts reached: {str(last_error)}",
-                }
-            )
+        # Only reachable when max_attempts allows no attempt at all
+        raise EERestException(
+            {
+                "code": 500,
+                "message": "Max retry attempts reached with unknown error",
+            }
+        )
 
     def set_url_project(self, url: str) -> str:
         """Set the API URL with the project id"""
